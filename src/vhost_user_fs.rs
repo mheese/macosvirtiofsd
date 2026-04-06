@@ -21,6 +21,7 @@ use virtio_bindings::bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
 };
+use vm_memory::ByteValued;
 use vm_memory::{GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{
@@ -47,8 +48,32 @@ const REQ_QUEUE_EVENT: u16 = 1;
 /// The maximum length of the tag.
 pub const MAX_TAG_LEN: usize = 36;
 
+/// Number of request queues (excluding hiprio).
+const REQUEST_QUEUES: u32 = 1;
+
+/// Virtio-fs device config space layout.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct VirtioFsConfig {
+    tag: [u8; MAX_TAG_LEN],
+    num_request_queues: u32,
+}
+
+// SAFETY: VirtioFsConfig is a plain data struct with no padding concerns.
+unsafe impl ByteValued for VirtioFsConfig {}
+
+impl Default for VirtioFsConfig {
+    fn default() -> Self {
+        VirtioFsConfig {
+            tag: [0u8; MAX_TAG_LEN],
+            num_request_queues: 0,
+        }
+    }
+}
+
 /// The vhost-user filesystem backend implementing `VhostUserBackend`.
 pub struct VhostUserFsBackend {
+    tag: String,
     server: Arc<Server<PassthroughFs>>,
     event_idx: AtomicBool,
     mem: RwLock<Option<VhostUserFsMemory>>,
@@ -57,7 +82,7 @@ pub struct VhostUserFsBackend {
 }
 
 impl VhostUserFsBackend {
-    pub fn new(passthrough_cfg: passthrough::Config) -> io::Result<Self> {
+    pub fn new(tag: String, passthrough_cfg: passthrough::Config) -> io::Result<Self> {
         let fs = PassthroughFs::new(passthrough_cfg)?;
         let server = Arc::new(Server::new(fs));
 
@@ -66,6 +91,7 @@ impl VhostUserFsBackend {
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         Ok(VhostUserFsBackend {
+            tag,
             server,
             event_idx: AtomicBool::new(false),
             mem: RwLock::new(None),
@@ -154,9 +180,29 @@ impl VhostUserBackend for VhostUserFsBackend {
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
-        VhostUserProtocolFeatures::MQ
-            | VhostUserProtocolFeatures::REPLY_ACK
-            | VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS
+        VhostUserProtocolFeatures::MQ | VhostUserProtocolFeatures::REPLY_ACK
+    }
+
+    fn get_config(&self, offset: u32, size: u32) -> Vec<u8> {
+        let mut tag_bytes = [0u8; MAX_TAG_LEN];
+        let tag_src = self.tag.as_bytes();
+        let copy_len = std::cmp::min(tag_src.len(), MAX_TAG_LEN);
+        tag_bytes[..copy_len].copy_from_slice(&tag_src[..copy_len]);
+
+        let config = VirtioFsConfig {
+            tag: tag_bytes,
+            num_request_queues: REQUEST_QUEUES,
+        };
+
+        let config_slice = config.as_slice();
+        let config_len = config_slice.len() as u32;
+
+        if offset >= config_len {
+            return Vec::new();
+        }
+
+        let end = std::cmp::min(offset + size, config_len) as usize;
+        config_slice[offset as usize..end].to_vec()
     }
 
     fn set_event_idx(&self, enabled: bool) {
@@ -233,7 +279,7 @@ impl VhostUserBackend for VhostUserFsBackend {
 
 /// Start the vhost-user daemon: listen on a socket, accept a connection,
 /// handle the vhost-user protocol, then run the event loop.
-pub fn run_daemon(socket_path: &str, shared_dir: &str, _tag: &str, cache: &str) -> io::Result<()> {
+pub fn run_daemon(socket_path: &str, shared_dir: &str, tag: &str, cache: &str) -> io::Result<()> {
     let cache_policy = match cache {
         "auto" => passthrough::CachePolicy::Auto,
         "always" => passthrough::CachePolicy::Always,
@@ -252,7 +298,7 @@ pub fn run_daemon(socket_path: &str, shared_dir: &str, _tag: &str, cache: &str) 
         ..passthrough::Config::default()
     };
 
-    let backend = Arc::new(VhostUserFsBackend::new(passthrough_cfg)?);
+    let backend = Arc::new(VhostUserFsBackend::new(tag.to_string(), passthrough_cfg)?);
     let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
 
     let mut daemon =
