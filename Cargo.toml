@@ -1,0 +1,24 @@
+[package]
+name = "macosvirtiofsd"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR BSD-3-Clause"
+description = "A virtiofs daemon for macOS, providing vhost-user backend for QEMU"
+
+[dependencies]
+bitflags = "1.0"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+env_logger = "0.11"
+libc = "0.2"
+log = "0.4"
+nix = { version = "0.30", features = ["fs", "dir"] }
+vhost = { version = "0.16", features = ["vhost-user", "vhost-user-backend"] }
+vhost-user-backend = "0.22"
+virtio-bindings = "0.2.6"
+virtio-queue = "0.17"
+vm-memory = { version = "0.17", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15"
+
+[patch.crates-io]
+vmm-sys-util = { path = "../vmm-sys-util" }
