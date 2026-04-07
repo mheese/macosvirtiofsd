@@ -18,7 +18,17 @@ See [virtiofsd macOS support discussion](https://gitlab.com/virtio-fs/virtiofsd/
   ```
 - **macOS** :-) (tested on Apple Silicon / aarch64)
 
-## Building
+## Installation
+
+Install directly from the repository:
+
+```bash
+cargo install --git https://github.com/mheese/macosvirtiofsd.git
+```
+
+This builds an optimized release binary and installs it to `~/.cargo/bin/macosvirtiofsd`.
+
+### Building from source
 
 ```bash
 git clone https://github.com/mheese/macosvirtiofsd.git
@@ -92,10 +102,12 @@ virtiofs over vhost-user requires shared file-backed memory. Add these flags to 
 
 # virtiofs socket and device
 -chardev socket,id=virtiofs0,path=/tmp/virtiofsd.sock
--device vhost-user-fs-pci,queue-size=1024,chardev=virtiofs0,tag=virtiofs
+-device vhost-user-fs-pci,queue-size=128,num-request-queues=1,chardev=virtiofs0,tag=virtiofs
 ```
 
-**Note:** `memory-backend-ram` does not work with vhost-user on macOS because it cannot produce file descriptors suitable for cross-process shared memory. You must use `memory-backend-file` with `share=on`.
+Using `num-request-queues=1` is currently recommended as the implementation is not multi-threaded yet, and otherwise one can easily trigger a lot of requests that will fill up the queue and will also cause an interrupt storm in the guest.
+
+**Note:** `memory-backend-ram` does not work with vhost-user on macOS because it cannot produce file descriptors suitable for cross-process shared memory. You must use `memory-backend-shm` (since QEMU version 9.2) or `memory-backend-file` with `share=on`.
 
 ### Full QEMU example (aarch64)
 
@@ -107,7 +119,7 @@ qemu-system-aarch64 \
     -smp 4 \
     -object memory-backend-file,id=mem0,size=8G,mem-path=/tmp/qemu-virtiofs-mem,share=on \
     -chardev socket,id=virtiofs0,path=/tmp/virtiofsd.sock \
-    -device vhost-user-fs-pci,queue-size=1024,chardev=virtiofs0,tag=virtiofs \
+    -device vhost-user-fs-pci,queue-size=128,num-request-queues=1,chardev=virtiofs0,tag=virtiofs \
     ... # other devices, disks, network, etc.
 ```
 
