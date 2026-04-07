@@ -21,4 +21,4 @@ vm-memory = { version = "0.17", features = ["backend-mmap", "backend-atomic"] }
 vmm-sys-util = "0.15"
 
 [patch.crates-io]
-vmm-sys-util = { path = "../vmm-sys-util" }
+vmm-sys-util = { path = "patches/vmm-sys-util" }

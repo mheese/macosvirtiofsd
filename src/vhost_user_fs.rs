@@ -279,7 +279,13 @@ impl VhostUserBackend for VhostUserFsBackend {
 
 /// Start the vhost-user daemon: listen on a socket, accept a connection,
 /// handle the vhost-user protocol, then run the event loop.
-pub fn run_daemon(socket_path: &str, shared_dir: &str, tag: &str, cache: &str) -> io::Result<()> {
+pub fn run_daemon(
+    socket_path: &str,
+    shared_dir: &str,
+    tag: &str,
+    cache: &str,
+    trusted_uidgid_map: Option<(u32, u32, u32, u32)>,
+) -> io::Result<()> {
     let cache_policy = match cache {
         "auto" => passthrough::CachePolicy::Auto,
         "always" => passthrough::CachePolicy::Always,
@@ -295,6 +301,7 @@ pub fn run_daemon(socket_path: &str, shared_dir: &str, tag: &str, cache: &str) -
     let passthrough_cfg = passthrough::Config {
         root_dir: shared_dir.to_string(),
         cache_policy,
+        trusted_uidgid_map,
         ..passthrough::Config::default()
     };
 

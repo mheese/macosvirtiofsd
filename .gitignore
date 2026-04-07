@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/patches/*/target/
 **/*.rs.bk
 
 # Cargo lock is committed for binaries

@@ -266,7 +266,11 @@ fn set_xattr_stat(
     owner: Option<(u32, u32)>,
     mode: Option<u32>,
 ) -> io::Result<()> {
-    let st = st.unwrap_or(istat(file, true)?);
+    debug!(
+        "set_xattr_stat called: owner={:?} mode={:?}",
+        owner, mode
+    );
+    let st = st.unwrap_or(istat(file, true, None)?);
     let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         libc::XATTR_NOFOLLOW
     } else {
@@ -349,19 +353,30 @@ fn stat_common(
     gid: Option<u32>,
     mode: Option<u32>,
     host: bool,
+    trusted_map: Option<(u32, u32, u32, u32)>,
 ) -> io::Result<bindings::stat64> {
     if !host {
-        if let Some(uid) = uid {
-            st.st_uid = uid;
-        }
-        if let Some(gid) = gid {
-            st.st_gid = gid;
-        }
-        if let Some(mode) = mode {
-            if mode as u16 & libc::S_IFMT == 0 {
-                st.st_mode = (st.st_mode & libc::S_IFMT) | mode as u16;
-            } else {
-                st.st_mode = mode as u16;
+        // If xattr provided overrides, apply them.
+        if uid.is_some() || gid.is_some() || mode.is_some() {
+            if let Some(uid) = uid {
+                st.st_uid = uid;
+            }
+            if let Some(gid) = gid {
+                st.st_gid = gid;
+            }
+            if let Some(mode) = mode {
+                if mode as u16 & libc::S_IFMT == 0 {
+                    st.st_mode = (st.st_mode & libc::S_IFMT) | mode as u16;
+                } else {
+                    st.st_mode = mode as u16;
+                }
+            }
+        } else if let Some((guest_uid, guest_gid, host_uid, host_gid)) = trusted_map {
+            // No xattr override exists. If the file is owned by the host uid:gid,
+            // report it as the mapped guest uid:gid. Mode passes through as-is.
+            if st.st_uid == host_uid && st.st_gid == host_gid {
+                st.st_uid = guest_uid;
+                st.st_gid = guest_gid;
             }
         }
     }
@@ -369,7 +384,11 @@ fn stat_common(
     Ok(st)
 }
 
-fn fstat(fd: RawFd, host: bool) -> io::Result<bindings::stat64> {
+fn fstat(
+    fd: RawFd,
+    host: bool,
+    trusted_map: Option<(u32, u32, u32, u32)>,
+) -> io::Result<bindings::stat64> {
     let mut st = MaybeUninit::<bindings::stat64>::zeroed();
 
     // Safe because the kernel will only write data in `st` and we check the return
@@ -380,7 +399,7 @@ fn fstat(fd: RawFd, host: bool) -> io::Result<bindings::stat64> {
         let st = unsafe { st.assume_init() };
         if !host {
             let (uid, gid, mode) = get_xattr_fstat(fd, st)?;
-            stat_common(st, uid, gid, mode, host)
+            stat_common(st, uid, gid, mode, host, trusted_map)
         } else {
             Ok(st)
         }
@@ -389,7 +408,11 @@ fn fstat(fd: RawFd, host: bool) -> io::Result<bindings::stat64> {
     }
 }
 
-fn lstat(c_path: &CString, host: bool) -> io::Result<bindings::stat64> {
+fn lstat(
+    c_path: &CString,
+    host: bool,
+    trusted_map: Option<(u32, u32, u32, u32)>,
+) -> io::Result<bindings::stat64> {
     let mut st = MaybeUninit::<bindings::stat64>::zeroed();
 
     // Safe because the kernel will only write data in `st` and we check the return
@@ -400,7 +423,7 @@ fn lstat(c_path: &CString, host: bool) -> io::Result<bindings::stat64> {
         let st = unsafe { st.assume_init() };
         if !host {
             let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
-            stat_common(st, uid, gid, mode, host)
+            stat_common(st, uid, gid, mode, host, trusted_map)
         } else {
             Ok(st)
         }
@@ -409,10 +432,14 @@ fn lstat(c_path: &CString, host: bool) -> io::Result<bindings::stat64> {
     }
 }
 
-fn istat(ihandle: &InodeHandle, host: bool) -> io::Result<bindings::stat64> {
+fn istat(
+    ihandle: &InodeHandle,
+    host: bool,
+    trusted_map: Option<(u32, u32, u32, u32)>,
+) -> io::Result<bindings::stat64> {
     match ihandle {
-        InodeHandle::Fd(fd) => fstat(*fd, host),
-        InodeHandle::Path(ref c_path) => lstat(c_path, host),
+        InodeHandle::Fd(fd) => fstat(*fd, host, trusted_map),
+        InodeHandle::Path(ref c_path) => lstat(c_path, host, trusted_map),
     }
 }
 
@@ -507,6 +534,17 @@ pub struct Config {
     pub proc_sfd_rawfd: Option<RawFd>,
 
     pub allow_root_dir_delete: bool,
+
+    /// Optional trusted guest-to-host UID/GID mapping.
+    ///
+    /// Format: (guest_uid, guest_gid, host_uid, host_gid)
+    ///
+    /// When set, filesystem operations from the matching guest uid:gid pair use
+    /// direct host permissions (real chmod/chown, no xattr overrides). Files owned
+    /// by host_uid:host_gid on the host are reported as guest_uid:guest_gid to the
+    /// guest. The xattr override mechanism is used as a fallback for non-matching
+    /// identities.
+    pub trusted_uidgid_map: Option<(u32, u32, u32, u32)>,
 }
 
 impl Default for Config {
@@ -520,6 +558,7 @@ impl Default for Config {
             xattr: true,
             proc_sfd_rawfd: None,
             allow_root_dir_delete: false,
+            trusted_uidgid_map: None,
         }
     }
 }
@@ -572,6 +611,83 @@ impl PassthroughFs {
             announce_submounts: AtomicBool::new(false),
             cfg,
         })
+    }
+
+    /// Returns true if the trusted UID/GID mapping is configured and both the
+    /// guest uid and gid match the configured guest pair.
+    fn is_trusted_match(&self, guest_uid: u32, guest_gid: u32) -> bool {
+        match self.cfg.trusted_uidgid_map {
+            Some((g_uid, g_gid, _, _)) => guest_uid == g_uid && guest_gid == g_gid,
+            None => false,
+        }
+    }
+
+    /// Returns the trusted mapping tuple if configured: (guest_uid, guest_gid, host_uid, host_gid).
+    fn trusted_map(&self) -> Option<(u32, u32, u32, u32)> {
+        self.cfg.trusted_uidgid_map
+    }
+
+    /// Check if a file has the override xattr set.
+    fn has_xattr_override(file: &InodeHandle) -> bool {
+        let res = match file {
+            InodeHandle::Fd(fd) => unsafe {
+                libc::fgetxattr(
+                    *fd,
+                    XATTR_KEY.as_ptr() as *const i8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            },
+            InodeHandle::Path(ref c_path) => unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    XATTR_KEY.as_ptr() as *const i8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            },
+        };
+        res >= 0
+    }
+
+    /// Remove the override xattr from a file, transitioning it to direct mode.
+    fn remove_xattr_override(file: &InodeHandle) -> io::Result<()> {
+        let res = match file {
+            InodeHandle::Fd(fd) => unsafe {
+                libc::fremovexattr(*fd, XATTR_KEY.as_ptr() as *const i8, 0)
+            },
+            InodeHandle::Path(ref c_path) => unsafe {
+                libc::removexattr(c_path.as_ptr(), XATTR_KEY.as_ptr() as *const i8, 0)
+            },
+        };
+        if res < 0 {
+            let err = io::Error::last_os_error();
+            // ENODATA means xattr doesn't exist - that's fine
+            if err.raw_os_error() != Some(libc::ENODATA) {
+                return Err(linux_error(err));
+            }
+        }
+        Ok(())
+    }
+
+    /// Perform a direct chmod on the host filesystem.
+    fn direct_chmod(file: &InodeHandle, mode: u32) -> io::Result<()> {
+        debug!("direct_chmod: mode={:o}", mode);
+        let res = match file {
+            InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as libc::mode_t) },
+            InodeHandle::Path(ref c_path) => unsafe {
+                libc::chmod(c_path.as_ptr(), mode as libc::mode_t)
+            },
+        };
+        if res < 0 {
+            Err(linux_error(io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
     }
 
     fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
@@ -672,7 +788,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&c_path, false)?;
+        let st = lstat(&c_path, false, self.trusted_map())?;
 
         debug!(
             "do_lookup: inode={} path={}",
@@ -798,6 +914,7 @@ impl PassthroughFs {
 
     fn do_open(
         &self,
+        _ctx: &Context,
         inode: Inode,
         kill_priv: bool,
         flags: u32,
@@ -813,11 +930,17 @@ impl PassthroughFs {
 
             remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(fd, false) {
+            if let Ok(st) = fstat(fd, false, self.trusted_map()) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
                 if new_mode != st.st_mode as u32 {
-                    if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
-                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                    if self.trusted_map().is_some() && !Self::has_xattr_override(&ihandle) {
+                        if let Err(err) = Self::direct_chmod(&ihandle, new_mode) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
+                    } else {
+                        if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
                     }
                 }
             }
@@ -867,8 +990,8 @@ impl PassthroughFs {
     fn do_getattr(&self, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
-            InodeHandle::Path(c_path) => lstat(&c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(fd, false)?,
+            InodeHandle::Path(c_path) => lstat(&c_path, false, self.trusted_map())?,
+            InodeHandle::Fd(fd) => fstat(fd, false, self.trusted_map())?,
         };
 
         Ok((st, self.cfg.attr_timeout))
@@ -884,7 +1007,7 @@ impl PassthroughFs {
     }
 
     fn store_unlinked_fd(&self, unlinked_fd: RawFd) -> io::Result<()> {
-        let st = fstat(unlinked_fd, true)?;
+        let st = fstat(unlinked_fd, true, None)?;
         let altkey = InodeAltKey {
             ino: st.st_ino,
             dev: st.st_dev,
@@ -1118,7 +1241,7 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd above.
         let f = unsafe { File::from_raw_fd(fd) };
 
-        let st = fstat(f.as_raw_fd(), true)?;
+        let st = fstat(f.as_raw_fd(), true, None)?;
 
         // Safe because this doesn't modify any memory and there is no need to check the return
         // value because this system call always succeeds. We need to clear the umask here because
@@ -1200,11 +1323,11 @@ impl FileSystem for PassthroughFs {
 
     fn opendir(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, false, flags | libc::O_DIRECTORY as u32)
+        self.do_open(&ctx, inode, false, flags | libc::O_DIRECTORY as u32)
     }
 
     fn releasedir(
@@ -1228,8 +1351,11 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
 
+        let trusted = self.is_trusted_match(ctx.uid, ctx.gid);
+        let mkdir_mode = if trusted { mode & !umask } else { 0o700 };
+
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::mkdir(c_path.as_ptr(), 0o700) };
+        let res = unsafe { libc::mkdir(c_path.as_ptr(), mkdir_mode as libc::mode_t) };
         if res == 0 {
             let ihandle = InodeHandle::Path(c_path);
             // Set security context
@@ -1237,13 +1363,20 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, false)?
             };
 
-            set_xattr_stat(
-                &ihandle,
-                None,
-                Some((ctx.uid, ctx.gid)),
-                Some(mode & !umask),
-            )?;
-            self.do_lookup(parent, name)
+            if trusted {
+                let mut entry = self.do_lookup(parent, name)?;
+                entry.attr.st_uid = ctx.uid;
+                entry.attr.st_gid = ctx.gid;
+                Ok(entry)
+            } else {
+                set_xattr_stat(
+                    &ihandle,
+                    None,
+                    Some((ctx.uid, ctx.gid)),
+                    Some(mode & !umask),
+                )?;
+                self.do_lookup(parent, name)
+            }
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -1296,12 +1429,12 @@ impl FileSystem for PassthroughFs {
 
     fn open(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, kill_priv, flags)
+        self.do_open(&ctx, inode, kill_priv, flags)
     }
 
     fn release(
@@ -1331,7 +1464,10 @@ impl FileSystem for PassthroughFs {
         let c_path = self.name_to_path(parent, name)?;
 
         let flags = self.parse_open_flags(flags as i32);
-        let hostmode = if (flags & libc::O_DIRECTORY) != 0 {
+        let trusted = self.is_trusted_match(ctx.uid, ctx.gid);
+        let hostmode = if trusted {
+            mode & !(umask & 0o777)
+        } else if (flags & libc::O_DIRECTORY) != 0 {
             0o700
         } else {
             0o600
@@ -1352,14 +1488,16 @@ impl FileSystem for PassthroughFs {
         }
         let ihandle = InodeHandle::Fd(fd);
 
-        if let Err(e) = set_xattr_stat(
-            &ihandle,
-            None,
-            Some((ctx.uid, ctx.gid)),
-            Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
-        ) {
-            unsafe { libc::close(fd) };
-            return Err(e);
+        if !trusted {
+            if let Err(e) = set_xattr_stat(
+                &ihandle,
+                None,
+                Some((ctx.uid, ctx.gid)),
+                Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
+            ) {
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
         }
 
         // Set security context
@@ -1377,7 +1515,11 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
-        let entry = self.do_lookup(parent, name)?;
+        let mut entry = self.do_lookup(parent, name)?;
+        if trusted {
+            entry.attr.st_uid = ctx.uid;
+            entry.attr.st_gid = ctx.gid;
+        }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -1464,12 +1606,18 @@ impl FileSystem for PassthroughFs {
 
             remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(fd, false) {
+            if let Ok(st) = fstat(fd, false, self.trusted_map()) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
                 if new_mode != st.st_mode as u32 {
-                    // Update mode in xattr
-                    if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
-                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                    if self.trusted_map().is_some() && !Self::has_xattr_override(&ihandle) {
+                        if let Err(err) = Self::direct_chmod(&ihandle, new_mode) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
+                    } else {
+                        // Update mode in xattr
+                        if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
                     }
                 }
             }
@@ -1513,7 +1661,13 @@ impl FileSystem for PassthroughFs {
         };
 
         if valid.contains(SetattrValid::MODE) {
-            set_xattr_stat(&ihandle, None, None, Some(attr.st_mode as u32))?
+            if self.trusted_map().is_some() && !Self::has_xattr_override(&ihandle) {
+                // File is in direct mode (no xattr override) with trusted mapping active.
+                // Apply chmod directly to the host filesystem.
+                Self::direct_chmod(&ihandle, attr.st_mode as u32)?;
+            } else {
+                set_xattr_stat(&ihandle, None, None, Some(attr.st_mode as u32))?;
+            }
         }
 
         if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
@@ -1531,7 +1685,7 @@ impl FileSystem for PassthroughFs {
             };
 
             remove_security_capability(&ihandle);
-            let st = istat(&ihandle, false)?;
+            let st = istat(&ihandle, false, self.trusted_map())?;
 
             // Clear suid/sgid if UID or GID is being changed
             let new_mode = clear_suid_sgid(st.st_mode as u32);
@@ -1540,7 +1694,36 @@ impl FileSystem for PassthroughFs {
             } else {
                 None
             };
-            set_xattr_stat(&ihandle, Some(st), Some((uid, gid)), new_mode)?;
+
+            if self.is_trusted_match(uid, gid) {
+                // Target is the trusted pair: transition to direct mode
+                // First check if there was a mode override we need to apply directly
+                let has_xattr = Self::has_xattr_override(&ihandle);
+                Self::remove_xattr_override(&ihandle)?;
+                if has_xattr {
+                    // Apply the virtual mode directly to the host file
+                    let effective_mode = new_mode.unwrap_or(st.st_mode as u32);
+                    Self::direct_chmod(&ihandle, effective_mode)?;
+                }
+            } else {
+                // Target is NOT the trusted pair
+                let was_direct = !Self::has_xattr_override(&ihandle);
+                if was_direct {
+                    // Transitioning from direct mode to xattr mode.
+                    // Preserve the current host mode in the xattr so the guest
+                    // view doesn't change when we make the host mode restrictive.
+                    let current_mode = new_mode.unwrap_or(st.st_mode as u32);
+                    set_xattr_stat(&ihandle, Some(st), Some((uid, gid)), Some(current_mode))?;
+                    let restrictive = if (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32 {
+                        0o700
+                    } else {
+                        0o600
+                    };
+                    Self::direct_chmod(&ihandle, restrictive)?;
+                } else {
+                    set_xattr_stat(&ihandle, Some(st), Some((uid, gid)), new_mode)?;
+                }
+            }
         }
 
         if valid.contains(SetattrValid::SIZE) {
@@ -1554,10 +1737,14 @@ impl FileSystem for PassthroughFs {
 
                     // Clear security.capability on truncate unconditionally
                     remove_security_capability(&ihandle);
-                    let st = fstat(fd, false)?;
+                    let st = fstat(fd, false, self.trusted_map())?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
-                        set_xattr_stat(&ihandle, Some(st), None, Some(new_mode))?;
+                        if self.trusted_map().is_some() && !Self::has_xattr_override(&ihandle) {
+                            Self::direct_chmod(&ihandle, new_mode)?;
+                        } else {
+                            set_xattr_stat(&ihandle, Some(st), None, Some(new_mode))?;
+                        }
                     }
                 }
                 InodeHandle::Path(_) => {
@@ -1574,10 +1761,14 @@ impl FileSystem for PassthroughFs {
                     // reuse the FD we just opened, thus reducing the number of syscalls.
                     let ihandle = InodeHandle::Fd(f.as_raw_fd());
                     remove_security_capability(&ihandle);
-                    let st = istat(&ihandle, false)?;
+                    let st = istat(&ihandle, false, self.trusted_map())?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
-                        set_xattr_stat(&ihandle, Some(st), None, Some(new_mode))?;
+                        if self.trusted_map().is_some() && !Self::has_xattr_override(&ihandle) {
+                            Self::direct_chmod(&ihandle, new_mode)?;
+                        } else {
+                            set_xattr_stat(&ihandle, Some(st), None, Some(new_mode))?;
+                        }
                     }
                 }
             };
@@ -1698,11 +1889,14 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
 
+        let trusted = self.is_trusted_match(ctx.uid, ctx.gid);
+        let create_mode = if trusted { mode & !umask } else { 0o600 };
+
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
                 libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600,
+                create_mode,
             )
         };
         if fd < 0 {
@@ -1715,18 +1909,25 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, false)?
             };
 
-            if let Err(e) = set_xattr_stat(
-                &ihandle,
-                None,
-                Some((ctx.uid, ctx.gid)),
-                Some(mode & !umask),
-            ) {
-                unsafe { libc::close(fd) };
-                return Err(e);
+            if !trusted {
+                if let Err(e) = set_xattr_stat(
+                    &ihandle,
+                    None,
+                    Some((ctx.uid, ctx.gid)),
+                    Some(mode & !umask),
+                ) {
+                    unsafe { libc::close(fd) };
+                    return Err(e);
+                }
             }
 
             unsafe { libc::close(fd) };
-            self.do_lookup(parent, name)
+            let mut entry = self.do_lookup(parent, name)?;
+            if trusted {
+                entry.attr.st_uid = ctx.uid;
+                entry.attr.st_gid = ctx.gid;
+            }
+            Ok(entry)
         }
     }
 
@@ -1774,7 +1975,9 @@ impl FileSystem for PassthroughFs {
 
             let mut entry = self.do_lookup(parent, name)?;
             let mode = libc::S_IFLNK | 0o777;
-            set_xattr_stat(&ihandle, None, Some((ctx.uid, ctx.gid)), Some(mode as u32))?;
+            if !self.is_trusted_match(ctx.uid, ctx.gid) {
+                set_xattr_stat(&ihandle, None, Some((ctx.uid, ctx.gid)), Some(mode as u32))?;
+            }
             entry.attr.st_uid = ctx.uid;
             entry.attr.st_gid = ctx.gid;
             entry.attr.st_mode = mode;
@@ -1880,8 +2083,8 @@ impl FileSystem for PassthroughFs {
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         let st = match self.inode_to_handle(inode, true)? {
-            InodeHandle::Path(c_path) => lstat(&c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(fd, false)?,
+            InodeHandle::Path(c_path) => lstat(&c_path, false, self.trusted_map())?,
+            InodeHandle::Fd(fd) => fstat(fd, false, self.trusted_map())?,
         };
 
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
@@ -2185,7 +2388,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        let st = fstat(fd, true)?;
+        let st = fstat(fd, true, None)?;
         if st.st_size >= proposed_length {
             // fallocate should not shrink the file. The file is already larger than needed.
             return Ok(());
