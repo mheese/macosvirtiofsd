@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use log::{debug, error};
+use log::{debug, error, info};
 
 use std::convert::TryInto;
 use std::ffi::{CStr, CString, FromBytesWithNulError, FromVecWithNulError};
@@ -911,6 +911,7 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok(want) => {
                 let enabled = (capable & (want | supported)).bits();
                 self.options.store(enabled, Ordering::Relaxed);
+                info!("Guest filesystem mounted (FUSE {major}.{minor})");
 
                 let out = InitOut {
                     major: KERNEL_VERSION,
@@ -1173,6 +1174,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
     fn destroy(&self) -> Result<usize> {
         // No reply to this function.
+        info!("Guest filesystem unmounted");
         self.fs.destroy();
 
         Ok(0)
