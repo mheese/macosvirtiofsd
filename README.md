@@ -43,7 +43,7 @@ The binary is at `target/release/macosvirtiofsd`.
 ### Running the daemon
 
 ```bash
-macosvirtiofsd \
+RUST_LOG="info" macosvirtiofsd \
     --socket-path /tmp/virtiofsd.sock \
     --shared-dir /Users/youruser/shared
 ```
@@ -55,7 +55,7 @@ By default, file permissions in the guest are managed via extended attributes (`
 For development workflows where you share source code or git repositories between host and guest, you can map a single guest UID:GID pair to the host process's identity. This enables direct filesystem operations (real `chmod`, real permissions) instead of xattr overrides for that identity:
 
 ```bash
-macosvirtiofsd \
+RUST_LOG="info" macosvirtiofsd \
     --socket-path /tmp/virtiofsd.sock \
     --shared-dir /Users/youruser/src \
     --trusted-guest-uidgid-map 1000:1000
