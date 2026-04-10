@@ -666,8 +666,11 @@ impl PassthroughFs {
         };
         if res < 0 {
             let err = io::Error::last_os_error();
-            // ENODATA means xattr doesn't exist - that's fine
-            if err.raw_os_error() != Some(libc::ENODATA) {
+            // ENODATA (Linux) / ENOATTR (macOS) means xattr doesn't exist - that's fine
+            let is_not_found = err.raw_os_error() == Some(libc::ENODATA);
+            #[cfg(target_os = "macos")]
+            let is_not_found = is_not_found || err.raw_os_error() == Some(libc::ENOATTR);
+            if !is_not_found {
                 return Err(linux_error(err));
             }
         }
@@ -928,7 +931,7 @@ impl PassthroughFs {
             let fd = file.read().unwrap().as_raw_fd();
             let ihandle = InodeHandle::Fd(fd);
 
-            remove_security_capability(&ihandle);
+            remove_security_capability(&ihandle, inode);
 
             if let Ok(st) = fstat(fd, false, self.trusted_map()) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
@@ -1141,7 +1144,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 }
 
 /// Remove the security.capability extended attribute
-fn remove_security_capability(file: &InodeHandle) {
+fn remove_security_capability(file: &InodeHandle, inode: u64) {
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
             libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
@@ -1151,9 +1154,15 @@ fn remove_security_capability(file: &InodeHandle) {
         },
     };
 
-    // ENODATA means the attribute didn't exist, which is fine
-    if ret != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA) {
-        warn!("Error removing security.capability from file");
+    // ENODATA (Linux) / ENOATTR (macOS) means the attribute didn't exist, which is fine
+    if ret != 0 {
+        let err = io::Error::last_os_error();
+        let is_not_found = err.raw_os_error() == Some(libc::ENODATA);
+        #[cfg(target_os = "macos")]
+        let is_not_found = is_not_found || err.raw_os_error() == Some(libc::ENOATTR);
+        if !is_not_found {
+            warn!("Error removing security.capability for inode {inode}: {err}");
+        }
     }
 }
 
@@ -1509,7 +1518,7 @@ impl FileSystem for PassthroughFs {
         // We don't need to clear suid/sgid here because we've just updated them
         // unconditionally above.
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
-            remove_security_capability(&ihandle);
+            remove_security_capability(&ihandle, parent);
         }
 
         // Safe because we just opened this fd.
@@ -1604,7 +1613,7 @@ impl FileSystem for PassthroughFs {
             let fd = f.as_raw_fd();
             let ihandle = InodeHandle::Fd(fd);
 
-            remove_security_capability(&ihandle);
+            remove_security_capability(&ihandle, inode);
 
             if let Ok(st) = fstat(fd, false, self.trusted_map()) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
@@ -1684,7 +1693,7 @@ impl FileSystem for PassthroughFs {
                 u32::MAX
             };
 
-            remove_security_capability(&ihandle);
+            remove_security_capability(&ihandle, inode);
             let st = istat(&ihandle, false, self.trusted_map())?;
 
             // Clear suid/sgid if UID or GID is being changed
@@ -1736,7 +1745,7 @@ impl FileSystem for PassthroughFs {
                     }
 
                     // Clear security.capability on truncate unconditionally
-                    remove_security_capability(&ihandle);
+                    remove_security_capability(&ihandle, inode);
                     let st = fstat(fd, false, self.trusted_map())?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
@@ -1760,7 +1769,7 @@ impl FileSystem for PassthroughFs {
                     // Do this here even if it means duplicating the code above to be able to
                     // reuse the FD we just opened, thus reducing the number of syscalls.
                     let ihandle = InodeHandle::Fd(f.as_raw_fd());
-                    remove_security_capability(&ihandle);
+                    remove_security_capability(&ihandle, inode);
                     let st = istat(&ihandle, false, self.trusted_map())?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
