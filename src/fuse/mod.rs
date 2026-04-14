@@ -9,6 +9,7 @@
 pub mod bindings;
 pub mod filesystem;
 pub mod fs_utils;
+#[allow(clippy::module_inception)]
 pub mod fuse;
 pub mod linux_errno;
 pub mod multikey;

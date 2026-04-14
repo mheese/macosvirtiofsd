@@ -25,7 +25,7 @@ pub enum Error {
     FindMemoryRegion,
     GuestMemoryError(GuestMemoryError),
     InvalidChain,
-    IoError(io::Error),
+    Io(io::Error),
     SplitOutOfBounds(usize),
     VolatileMemoryError(VolatileMemoryError),
 }
@@ -42,7 +42,7 @@ impl Display for Error {
             FindMemoryRegion => write!(f, "no memory region for this address range"),
             GuestMemoryError(e) => write!(f, "descriptor guest memory error: {e}"),
             InvalidChain => write!(f, "invalid descriptor chain"),
-            IoError(e) => write!(f, "descriptor I/O error: {e}"),
+            Io(e) => write!(f, "descriptor I/O error: {e}"),
             SplitOutOfBounds(off) => write!(f, "`DescriptorChain` split is out of bounds: {off}"),
             VolatileMemoryError(e) => write!(f, "volatile memory error: {e}"),
         }

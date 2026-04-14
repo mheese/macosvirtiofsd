@@ -28,8 +28,10 @@ use super::fuse;
 use super::linux_errno::{linux_error, LINUX_ERANGE};
 use super::multikey::MultikeyBTreeMap;
 
-const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
-const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
+const XATTR_STAT_KEY: &[u8] = b"user.virtiofs.stat\0";
+const XATTR_STAT_KEY_LEGACY: &[u8] = b"user.containers.override_stat\0";
+const XATTR_REMAP_PREFIX: &[u8] = b"user.virtiofs.xattr."; // no NUL - used for prefix matching
+const XATTR_VIRTIOFS_PREFIX: &[u8] = b"user.virtiofs."; // no NUL - used for prefix matching
 
 const UID_MAX: u32 = u32::MAX - 1;
 
@@ -157,6 +159,56 @@ fn einval() -> io::Error {
     linux_error(io::Error::from_raw_os_error(libc::EINVAL))
 }
 
+/// Maps a guest xattr name to the host xattr name by prepending the remap prefix.
+/// All guest xattrs are stored under `user.virtiofs.xattr.<original_name>` on the host.
+fn remap_xattr_name(guest_name: &CStr) -> CString {
+    let bytes = guest_name.to_bytes();
+    let mut remapped = Vec::with_capacity(XATTR_REMAP_PREFIX.len() + bytes.len() + 1);
+    remapped.extend_from_slice(XATTR_REMAP_PREFIX);
+    remapped.extend_from_slice(bytes);
+    // Safe: XATTR_REMAP_PREFIX has no NUL and guest_name's bytes (from CStr::to_bytes)
+    // have no NUL, so the concatenation has no interior NULs.
+    unsafe { CString::from_vec_unchecked(remapped) }
+}
+
+/// Reverse-maps a host xattr name back to the guest name.
+/// Returns `Some(guest_name)` for remapped xattrs (`user.virtiofs.xattr.*` with prefix stripped).
+/// Returns `None` for everything else (internal `user.virtiofs.*` xattrs, host-native xattrs).
+fn unremap_xattr_name(host_name: &[u8]) -> Option<Vec<u8>> {
+    if host_name.starts_with(XATTR_REMAP_PREFIX) {
+        Some(host_name[XATTR_REMAP_PREFIX.len()..].to_vec())
+    } else {
+        None
+    }
+}
+
+/// Returns true if the given guest xattr name falls in the virtiofs internal
+/// namespace (`user.virtiofs.*`). Guest access to these must be blocked.
+fn is_virtiofs_internal(name: &CStr) -> bool {
+    name.to_bytes().starts_with(XATTR_VIRTIOFS_PREFIX)
+}
+
+/// Remove an xattr, treating "not found" (ENODATA on Linux, ENOATTR on macOS)
+/// as success. Returns Err only for real failures.
+fn remove_xattr_safe(file: &InodeHandle, name: *const libc::c_char) -> io::Result<()> {
+    let ret = match file {
+        InodeHandle::Path(path) => unsafe { libc::removexattr(path.as_ptr(), name, 0) },
+        InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(*fd, name, 0) },
+    };
+    if ret == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    let is_not_found = err.raw_os_error() == Some(libc::ENODATA);
+    #[cfg(target_os = "macos")]
+    let is_not_found = is_not_found || err.raw_os_error() == Some(libc::ENOATTR);
+    if is_not_found {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
 fn item_to_value(item: &[u8], radix: u32) -> Option<u32> {
     match std::str::from_utf8(item) {
         Ok(val) => match u32::from_str_radix(val, radix) {
@@ -199,16 +251,29 @@ fn get_xattr_fstat(
     } else {
         0
     };
-    let res = unsafe {
+    // Try new key first, fall back to legacy key for backward compatibility
+    let mut res = unsafe {
         libc::fgetxattr(
             fd,
-            XATTR_KEY.as_ptr() as *const i8,
+            XATTR_STAT_KEY.as_ptr() as *const i8,
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
             0,
             options,
         )
     };
+    if res < 0 {
+        res = unsafe {
+            libc::fgetxattr(
+                fd,
+                XATTR_STAT_KEY_LEGACY.as_ptr() as *const i8,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                options,
+            )
+        };
+    }
     if res < 0 {
         debug!("fget_xattr error: {res}");
         return Ok((None, None, None));
@@ -229,16 +294,29 @@ fn get_xattr_lstat(
     } else {
         0
     };
-    let res = unsafe {
+    // Try new key first, fall back to legacy key for backward compatibility
+    let mut res = unsafe {
         libc::getxattr(
             path.as_ptr(),
-            XATTR_KEY.as_ptr() as *const i8,
+            XATTR_STAT_KEY.as_ptr() as *const i8,
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
             0,
             options,
         )
     };
+    if res < 0 {
+        res = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                XATTR_STAT_KEY_LEGACY.as_ptr() as *const i8,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                options,
+            )
+        };
+    }
     if res < 0 {
         debug!("fget_xattr error: {res}");
         return Ok((None, None, None));
@@ -321,7 +399,7 @@ fn set_xattr_stat(
         InodeHandle::Path(path) => unsafe {
             libc::setxattr(
                 path.as_ptr(),
-                XATTR_KEY.as_ptr() as *const i8,
+                XATTR_STAT_KEY.as_ptr() as *const i8,
                 buf.as_ptr() as *mut libc::c_void,
                 buf.len() as libc::size_t,
                 0,
@@ -331,7 +409,7 @@ fn set_xattr_stat(
         InodeHandle::Fd(fd) => unsafe {
             libc::fsetxattr(
                 *fd,
-                XATTR_KEY.as_ptr() as *const i8,
+                XATTR_STAT_KEY.as_ptr() as *const i8,
                 buf.as_ptr() as *mut libc::c_void,
                 buf.len() as libc::size_t,
                 0,
@@ -627,13 +705,13 @@ impl PassthroughFs {
         self.cfg.trusted_uidgid_map
     }
 
-    /// Check if a file has the override xattr set.
+    /// Check if a file has the override xattr set (new or legacy key).
     fn has_xattr_override(file: &InodeHandle) -> bool {
         let res = match file {
             InodeHandle::Fd(fd) => unsafe {
                 libc::fgetxattr(
                     *fd,
-                    XATTR_KEY.as_ptr() as *const i8,
+                    XATTR_STAT_KEY.as_ptr() as *const i8,
                     std::ptr::null_mut(),
                     0,
                     0,
@@ -643,7 +721,33 @@ impl PassthroughFs {
             InodeHandle::Path(ref c_path) => unsafe {
                 libc::getxattr(
                     c_path.as_ptr(),
-                    XATTR_KEY.as_ptr() as *const i8,
+                    XATTR_STAT_KEY.as_ptr() as *const i8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            },
+        };
+        if res >= 0 {
+            return true;
+        }
+        // Fall back to legacy key
+        let res = match file {
+            InodeHandle::Fd(fd) => unsafe {
+                libc::fgetxattr(
+                    *fd,
+                    XATTR_STAT_KEY_LEGACY.as_ptr() as *const i8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            },
+            InodeHandle::Path(ref c_path) => unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    XATTR_STAT_KEY_LEGACY.as_ptr() as *const i8,
                     std::ptr::null_mut(),
                     0,
                     0,
@@ -656,24 +760,9 @@ impl PassthroughFs {
 
     /// Remove the override xattr from a file, transitioning it to direct mode.
     fn remove_xattr_override(file: &InodeHandle) -> io::Result<()> {
-        let res = match file {
-            InodeHandle::Fd(fd) => unsafe {
-                libc::fremovexattr(*fd, XATTR_KEY.as_ptr() as *const i8, 0)
-            },
-            InodeHandle::Path(ref c_path) => unsafe {
-                libc::removexattr(c_path.as_ptr(), XATTR_KEY.as_ptr() as *const i8, 0)
-            },
-        };
-        if res < 0 {
-            let err = io::Error::last_os_error();
-            // ENODATA (Linux) / ENOATTR (macOS) means xattr doesn't exist - that's fine
-            let is_not_found = err.raw_os_error() == Some(libc::ENODATA);
-            #[cfg(target_os = "macos")]
-            let is_not_found = is_not_found || err.raw_os_error() == Some(libc::ENOATTR);
-            if !is_not_found {
-                return Err(linux_error(err));
-            }
-        }
+        remove_xattr_safe(file, XATTR_STAT_KEY.as_ptr() as *const libc::c_char)?;
+        // Also remove legacy key if present
+        remove_xattr_safe(file, XATTR_STAT_KEY_LEGACY.as_ptr() as *const libc::c_char)?;
         Ok(())
     }
 
@@ -940,10 +1029,8 @@ impl PassthroughFs {
                         if let Err(err) = Self::direct_chmod(&ihandle, new_mode) {
                             error!("Couldn't clear suid/sgid for inode {inode}: {err}");
                         }
-                    } else {
-                        if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
-                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
-                        }
+                    } else if let Err(err) = set_xattr_stat(&ihandle, Some(st), None, Some(new_mode)) {
+                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
                     }
                 }
             }
@@ -1112,12 +1199,13 @@ impl PassthroughFs {
 }
 
 fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Result<()> {
+    let remapped_name = remap_xattr_name(&secctx.name);
     let options = if symlink { libc::XATTR_NOFOLLOW } else { 0 };
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
             libc::setxattr(
                 path.as_ptr(),
-                secctx.name.as_ptr(),
+                remapped_name.as_ptr(),
                 secctx.secctx.as_ptr() as *const libc::c_void,
                 secctx.secctx.len(),
                 0,
@@ -1127,7 +1215,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
         InodeHandle::Fd(fd) => unsafe {
             libc::fsetxattr(
                 *fd,
-                secctx.name.as_ptr(),
+                remapped_name.as_ptr(),
                 secctx.secctx.as_ptr() as *const libc::c_void,
                 secctx.secctx.len(),
                 0,
@@ -1143,26 +1231,15 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     }
 }
 
-/// Remove the security.capability extended attribute
+/// Remove the security.capability extended attribute.
+/// This implements the Linux kernel security invariant: when a file is modified
+/// (written to, truncated, or has its owner changed), file capabilities must be
+/// stripped to prevent a modified binary from retaining elevated privileges.
 fn remove_security_capability(file: &InodeHandle, inode: u64) {
-    let ret = match file {
-        InodeHandle::Path(path) => unsafe {
-            libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
-        },
-        InodeHandle::Fd(fd) => unsafe {
-            libc::fremovexattr(*fd, SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
-        },
-    };
-
-    // ENODATA (Linux) / ENOATTR (macOS) means the attribute didn't exist, which is fine
-    if ret != 0 {
-        let err = io::Error::last_os_error();
-        let is_not_found = err.raw_os_error() == Some(libc::ENODATA);
-        #[cfg(target_os = "macos")]
-        let is_not_found = is_not_found || err.raw_os_error() == Some(libc::ENOATTR);
-        if !is_not_found {
-            warn!("Error removing security.capability for inode {inode}: {err}");
-        }
+    let guest_name = c"security.capability";
+    let host_name = remap_xattr_name(guest_name);
+    if let Err(err) = remove_xattr_safe(file, host_name.as_ptr()) {
+        warn!("Error removing security.capability for inode {inode}: {err}");
     }
 }
 
@@ -2156,9 +2233,18 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
 
-        if name.to_bytes() == XATTR_KEY {
+        // Defense-in-depth: block guest access to virtiofs internal namespace
+        if is_virtiofs_internal(name) {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
         }
+        // Also block the legacy stat key
+        if name.to_bytes()
+            == &XATTR_STAT_KEY_LEGACY[..XATTR_STAT_KEY_LEGACY.len() - 1]
+        {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
+        }
+
+        let host_name = remap_xattr_name(name);
 
         let mut mflags: i32 = 0;
         if (flags as i32) & bindings::LINUX_XATTR_CREATE != 0 {
@@ -2173,7 +2259,7 @@ impl FileSystem for PassthroughFs {
             InodeHandle::Path(c_path) => unsafe {
                 libc::setxattr(
                     c_path.as_ptr(),
-                    name.as_ptr(),
+                    host_name.as_ptr(),
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
@@ -2183,7 +2269,7 @@ impl FileSystem for PassthroughFs {
             InodeHandle::Fd(fd) => unsafe {
                 libc::fsetxattr(
                     fd,
-                    name.as_ptr(),
+                    host_name.as_ptr(),
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
@@ -2212,9 +2298,18 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
 
-        if name.to_bytes() == XATTR_KEY {
+        // Defense-in-depth: block guest access to virtiofs internal namespace
+        if is_virtiofs_internal(name) {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
         }
+        // Also block the legacy stat key
+        if name.to_bytes()
+            == &XATTR_STAT_KEY_LEGACY[..XATTR_STAT_KEY_LEGACY.len() - 1]
+        {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
+        }
+
+        let host_name = remap_xattr_name(name);
 
         let mut buf = vec![0; size as usize];
 
@@ -2224,7 +2319,7 @@ impl FileSystem for PassthroughFs {
                 if size == 0 {
                     libc::getxattr(
                         c_path.as_ptr(),
-                        name.as_ptr(),
+                        host_name.as_ptr(),
                         std::ptr::null_mut(),
                         size as libc::size_t,
                         0,
@@ -2233,7 +2328,7 @@ impl FileSystem for PassthroughFs {
                 } else {
                     libc::getxattr(
                         c_path.as_ptr(),
-                        name.as_ptr(),
+                        host_name.as_ptr(),
                         buf.as_mut_ptr() as *mut libc::c_void,
                         size as libc::size_t,
                         0,
@@ -2245,7 +2340,7 @@ impl FileSystem for PassthroughFs {
                 if size == 0 {
                     libc::fgetxattr(
                         fd,
-                        name.as_ptr(),
+                        host_name.as_ptr(),
                         std::ptr::null_mut(),
                         size as libc::size_t,
                         0,
@@ -2254,7 +2349,7 @@ impl FileSystem for PassthroughFs {
                 } else {
                     libc::fgetxattr(
                         fd,
-                        name.as_ptr(),
+                        host_name.as_ptr(),
                         buf.as_mut_ptr() as *mut libc::c_void,
                         size as libc::size_t,
                         0,
@@ -2302,28 +2397,32 @@ impl FileSystem for PassthroughFs {
 
         buf.truncate(res as usize);
 
+        // Translate host xattr names back to guest names.
+        // Only xattrs under XATTR_REMAP_PREFIX are visible to the guest (with
+        // the prefix stripped). All other xattrs (internal virtiofs xattrs,
+        // host-native xattrs) are hidden.
         if size == 0 {
-            let mut clean_size = res as usize;
-
+            let mut clean_size: usize = 0;
             for attr in buf.split(|c| *c == 0) {
-                if attr.starts_with(&XATTR_KEY[..XATTR_KEY.len() - 1]) {
-                    clean_size -= XATTR_KEY.len();
+                if attr.is_empty() {
+                    continue;
+                }
+                if let Some(guest_name) = unremap_xattr_name(attr) {
+                    clean_size += guest_name.len() + 1; // +1 for NUL terminator
                 }
             }
-
             Ok(ListxattrReply::Count(clean_size as u32))
         } else {
             let mut clean_buf = Vec::new();
-
             for attr in buf.split(|c| *c == 0) {
-                if attr.is_empty() || attr.starts_with(&XATTR_KEY[..XATTR_KEY.len() - 1]) {
+                if attr.is_empty() {
                     continue;
                 }
-
-                clean_buf.extend_from_slice(attr);
-                clean_buf.push(0);
+                if let Some(guest_name) = unremap_xattr_name(attr) {
+                    clean_buf.extend_from_slice(&guest_name);
+                    clean_buf.push(0);
+                }
             }
-
             clean_buf.shrink_to_fit();
 
             if clean_buf.len() > size as usize {
@@ -2339,18 +2438,25 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
 
-        if name.to_bytes() == XATTR_KEY {
-            return Err(linux_error(io::Error::from_raw_os_error(
-                bindings::LINUX_EACCES,
-            )));
+        // Defense-in-depth: block guest access to virtiofs internal namespace
+        if is_virtiofs_internal(name) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
         }
+        // Also block the legacy stat key
+        if name.to_bytes()
+            == &XATTR_STAT_KEY_LEGACY[..XATTR_STAT_KEY_LEGACY.len() - 1]
+        {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EACCES)));
+        }
+
+        let host_name = remap_xattr_name(name);
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => unsafe {
-                libc::removexattr(c_path.as_ptr(), name.as_ptr(), 0)
+                libc::removexattr(c_path.as_ptr(), host_name.as_ptr(), 0)
             },
-            InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
+            InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, host_name.as_ptr(), 0) },
         };
         if res == 0 {
             Ok(())

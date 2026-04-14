@@ -48,7 +48,7 @@ RUST_LOG="info" macosvirtiofsd \
     --shared-dir /Users/youruser/shared
 ```
 
-By default, file permissions in the guest are managed via extended attributes (`user.containers.override_stat`). The guest sees virtual UID/GID ownership and permissions, while the host maintains restrictive file permissions (0600/0700). This ensures the daemon can run without elevated privileges.
+By default, file permissions in the guest are managed via extended attributes (`user.virtiofs.stat`). The guest sees virtual UID/GID ownership and permissions, while the host maintains restrictive file permissions (0600/0700). Guest xattrs in restricted namespaces are transparently remapped to `user.virtiofs.xattr.*` on the host. This ensures the daemon can run without elevated privileges.
 
 ### Trusted guest UID/GID mapping
 
@@ -135,7 +135,9 @@ The tag in the mount command must match the `tag=` parameter in the QEMU device 
 
 ### Default behavior (no `--trusted-guest-uidgid-map`)
 
-Files created by the guest are given restrictive permissions on the host (0600 for files, 0700 for directories). The guest-requested UID, GID, and mode are stored in the `user.containers.override_stat` extended attribute. When the guest reads file attributes, the xattr values are overlaid onto the real stat data, so the guest sees the expected ownership and permissions while the host filesystem remains locked down to the macosvirtiofsd user.
+Files created by the guest are given restrictive permissions on the host (0600 for files, 0700 for directories). The guest-requested UID, GID, and mode are stored in the `user.virtiofs.stat` extended attribute. When the guest reads file attributes, the xattr values are overlaid onto the real stat data, so the guest sees the expected ownership and permissions while the host filesystem remains locked down to the macosvirtiofsd user.
+
+All guest xattr operations are transparently remapped: guest xattr names are stored on the host with a `user.virtiofs.xattr.` prefix (e.g., `security.capability` becomes `user.virtiofs.xattr.security.capability`). This ensures that Linux-specific xattr namespaces (`security.*`, `trusted.*`, `system.*`) work correctly on macOS, where those namespaces are otherwise restricted.
 
 This means:
 - `chmod` in the guest only updates the xattr, not the host file mode

@@ -4,7 +4,12 @@
       "Bash(wc:*)",
       "Bash(find:*)",
       "Bash(cargo tree:*)",
-      "Bash(cargo doc:*)"
+      "Bash(cargo doc:*)",
+      "WebSearch",
+      "WebFetch(domain:www.qemu.org)",
+      "WebFetch(domain:manpages.debian.org)",
+      "WebFetch(domain:virtio-fs.gitlab.io)",
+      "Bash(git log:*)"
     ]
   }
 }

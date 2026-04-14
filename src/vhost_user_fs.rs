@@ -88,7 +88,7 @@ impl VhostUserFsBackend {
 
         let (exit_consumer, exit_notifier) =
             new_event_consumer_and_notifier(EventFlag::NONBLOCK | EventFlag::CLOEXEC)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
 
         Ok(VhostUserFsBackend {
             tag,
@@ -116,7 +116,7 @@ impl VhostUserFsBackend {
         > = vring_state
             .get_queue_mut()
             .iter(mem.clone())
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "failed to iterate queue"))?
+            .map_err(|_| io::Error::other("failed to iterate queue"))?
             .collect();
 
         for chain in avail_chains {
@@ -124,12 +124,12 @@ impl VhostUserFsBackend {
             let head_index = chain.head_index();
 
             let reader = Reader::new(&mem, chain.clone())
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("reader: {}", e)))?;
+                .map_err(|e| io::Error::other(format!("reader: {}", e)))?;
             let writer = Writer::new(&mem, chain)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("writer: {}", e)))?;
+                .map_err(|e| io::Error::other(format!("writer: {}", e)))?;
 
             let len = self.server.handle_message(reader, writer).map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("handle_message: {}", e))
+                io::Error::other(format!("handle_message: {}", e))
             })?;
 
             let used_len: u32 = len.try_into().unwrap_or(0);
@@ -235,10 +235,7 @@ impl VhostUserBackend for VhostUserFsBackend {
         _thread_id: usize,
     ) -> io::Result<()> {
         if evset != EventSet::IN {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "unexpected event type",
-            ));
+            return Err(io::Error::other("unexpected event type"));
         }
 
         let idx = match device_event {
@@ -251,10 +248,10 @@ impl VhostUserBackend for VhostUserFsBackend {
                 1
             }
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("unknown device event: {}", device_event),
-                ))
+                return Err(io::Error::other(format!(
+                    "unknown device event: {}",
+                    device_event
+                )))
             }
         };
 
@@ -310,17 +307,14 @@ pub fn run_daemon(
 
     let mut daemon =
         VhostUserDaemon::new(String::from("macosvirtiofsd"), backend, mem).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to create daemon: {}", e),
-            )
+            io::Error::other(format!("failed to create daemon: {}", e))
         })?;
 
     info!("Serving on {}", socket_path);
 
     daemon
         .serve(socket_path)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("daemon error: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("daemon error: {}", e)))?;
 
     info!("Daemon exited cleanly");
     Ok(())

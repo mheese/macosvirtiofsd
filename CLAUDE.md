@@ -48,7 +48,7 @@ QEMU guest ↔ vhost-user socket ↔ VhostUserFsBackend ↔ Server ↔ Passthrou
 
 ### Permission model (two modes):
 
-- **Default:** Host files get restrictive perms (0600/0700). Guest-requested permissions stored in xattr `user.containers.override_stat` with format `uid:gid:mode_octal`. No elevated privileges needed.
+- **Default:** Host files get restrictive perms (0600/0700). Guest-requested permissions stored in xattr `user.virtiofs.stat` with format `uid:gid:mode_octal`. Guest xattrs in restricted namespaces (security.*, trusted.*, system.*) are remapped to `user.virtiofs.xattr.<original_name>` on the host. No elevated privileges needed.
 - **Trusted mapping** (`--trusted-guest-uidgid-map`): A specific guest UID:GID maps to the host process UID/GID. That identity gets real chmod/chown; others fall back to xattr mode.
 
 ## Dependencies
