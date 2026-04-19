@@ -1137,10 +1137,16 @@ impl PassthroughFs {
         let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
             Ok(fd) => Some(fd),
             Err(err) => {
-                warn!(
-                    "Couldn't grab a file descriptor for file \"{}\": {err}",
-                    name.to_string_lossy()
-                );
+                // ELOOP is expected when unlinking a symlink on macOS: openat with
+                // O_NOFOLLOW on a symlink returns ELOOP (unlike Linux, which returns
+                // an fd to the link itself). Keeping a persistent fd is meaningless
+                // for a symlink anyway, so skip the optimization silently.
+                if err.raw_os_error() != Some(libc::ELOOP) {
+                    warn!(
+                        "Couldn't grab a file descriptor for file \"{}\": {err}",
+                        name.to_string_lossy()
+                    );
+                }
                 None
             }
         };
@@ -1239,7 +1245,35 @@ fn remove_security_capability(file: &InodeHandle, inode: u64) {
     let guest_name = c"security.capability";
     let host_name = remap_xattr_name(guest_name);
     if let Err(err) = remove_xattr_safe(file, host_name.as_ptr()) {
-        warn!("Error removing security.capability for inode {inode}: {err}");
+        // Enrich the warning with everything needed to identify the file on the
+        // host so the user can inspect it (`xattr -l`, `ls -le@`, `stat -f %Sf`).
+        let errno = err.raw_os_error().unwrap_or(-1);
+        let host_name_str = host_name.to_string_lossy();
+        match file {
+            InodeHandle::Fd(fd) => {
+                // Try fstat to get dev/ino for the file behind the fd.
+                let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+                // SAFETY: fstat writes into a valid stat64 struct; we check the
+                // return value before assuming it's initialized.
+                if unsafe { libc::fstat(*fd, st.as_mut_ptr()) } == 0 {
+                    let st = unsafe { st.assume_init() };
+                    warn!(
+                        "xattr remove failed: fuse_inode={inode} dev={} ino={} via=fd({fd}) name={host_name_str} err={err} errno={errno}",
+                        st.st_dev, st.st_ino
+                    );
+                } else {
+                    warn!(
+                        "xattr remove failed: fuse_inode={inode} via=fd({fd}) name={host_name_str} err={err} errno={errno}"
+                    );
+                }
+            }
+            InodeHandle::Path(path) => {
+                warn!(
+                    "xattr remove failed: fuse_inode={inode} via=path({}) name={host_name_str} err={err} errno={errno}",
+                    path.to_string_lossy()
+                );
+            }
+        }
     }
 }
 

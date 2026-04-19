@@ -11,7 +11,7 @@
 //! via the virtio-fs protocol, using QEMU's vhost-user interface.
 
 use clap::Parser;
-use log::info;
+use log::{info, warn};
 
 mod descriptor_utils;
 mod file_traits;
@@ -65,9 +65,49 @@ fn parse_uidgid(s: &str) -> Result<(u32, u32), String> {
     Ok((uid, gid))
 }
 
+/// Raise RLIMIT_NOFILE soft limit to the hard limit. macOS ships a very low
+/// default soft limit (typically 256); under heavy filesystem use we hold an
+/// fd per guest-open handle plus a persistent fd per unlinked-but-still-referenced
+/// inode, which exhausts 256 quickly and manifests as EMFILE on unlink.
+fn raise_nofile_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: lim is a valid, writable rlimit struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        warn!(
+            "getrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    if lim.rlim_cur >= lim.rlim_max {
+        info!("RLIMIT_NOFILE soft limit already at max: {}", lim.rlim_cur);
+        return;
+    }
+    let old = lim.rlim_cur;
+    lim.rlim_cur = lim.rlim_max;
+    // SAFETY: lim is a valid rlimit struct with rlim_cur <= rlim_max.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } != 0 {
+        warn!(
+            "setrlimit(RLIMIT_NOFILE, {}) failed: {}",
+            lim.rlim_max,
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    info!(
+        "RLIMIT_NOFILE soft limit raised: {} -> {}",
+        old, lim.rlim_cur
+    );
+}
+
 fn main() {
     env_logger::init();
     let args = Args::parse();
+
+    raise_nofile_limit();
 
     let trusted_uidgid_map = match &args.trusted_guest_uidgid_map {
         Some(s) => {
