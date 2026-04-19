@@ -95,7 +95,7 @@ virtiofs over vhost-user requires shared file-backed memory. Add these flags to 
 
 ```bash
 # Shared memory backend (required for vhost-user)
--object memory-backend-file,id=mem0,size=8G,mem-path=/tmp/qemu-virtiofs-mem,share=on
+-object memory-backend-shm,id=mem0,share=on,size=8G
 
 # Reference the memory backend from the machine definition
 -machine ...,memory-backend=mem0
@@ -117,7 +117,7 @@ qemu-system-aarch64 \
     -accel hvf \
     -cpu host \
     -smp 4 \
-    -object memory-backend-file,id=mem0,size=8G,mem-path=/tmp/qemu-virtiofs-mem,share=on \
+    -object memory-backend-shm,id=mem0,size=8G,share=on \
     -chardev socket,id=virtiofs0,path=/tmp/virtiofsd.sock \
     -device vhost-user-fs-pci,queue-size=128,num-request-queues=1,chardev=virtiofs0,tag=virtiofs \
     ... # other devices, disks, network, etc.
