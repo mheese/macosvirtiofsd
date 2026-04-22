@@ -1,3 +1,8 @@
+// Copyright The libkrun Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported verbatim from libkrun (src/devices/src/virtio/fs/macos/fs_utils.rs).
+
 use std::io;
 
 use super::linux_errno::linux_error;

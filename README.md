@@ -176,4 +176,4 @@ Yes, this project has been cobbled together with Claude Code in two relatively s
 
 ## License
 
-Apache-2.0 OR BSD-3-Clause, matching the licenses of the upstream projects this work is derived from.
+Apache-2.0 AND BSD-3-Clause. This project incorporates code from two upstream projects with different licenses: code derived from [libkrun](https://github.com/containers/libkrun) is Apache-2.0, and code derived from Chromium OS / crosvm is BSD-3-Clause. See the per-file SPDX headers for the license of each file, and `LICENSE-APACHE` / `LICENSE-BSD-3-Clause` for the full license texts. New code contributed to this project is dual-licensed `Apache-2.0 OR BSD-3-Clause`.

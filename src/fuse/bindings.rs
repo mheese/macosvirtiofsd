@@ -1,3 +1,8 @@
+// Copyright The libkrun Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported verbatim from libkrun (src/devices/src/virtio/bindings.rs).
+
 #![allow(clippy::missing_safety_doc)]
 use libc;
 

@@ -1,4 +1,4 @@
-// Copyright 2024 macosvirtiofsd contributors.
+// Copyright 2026 Marcus Heese.
 // SPDX-License-Identifier: Apache-2.0 OR BSD-3-Clause
 
 //! Vhost-user backend for virtio-fs, wiring the FUSE server to virtio queues
